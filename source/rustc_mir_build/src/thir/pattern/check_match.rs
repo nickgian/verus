@@ -29,7 +29,8 @@ use crate::diagnostics::*;
 
 pub(crate) fn check_match(tcx: TyCtxt<'_>, def_id: LocalDefId) -> Result<(), ErrorGuaranteed> {
     let typeck_results = tcx.typeck(def_id);
-    let (thir, expr) = tcx.thir_body(def_id)?;
+    // verus: this copy only checks contracts (rustc's own is the query)
+    let (thir, expr) = crate::verus::contract_thir(tcx, def_id);
     let thir = thir.borrow();
     let pattern_arena = TypedArena::default();
     let dropless_arena = DroplessArena::default();

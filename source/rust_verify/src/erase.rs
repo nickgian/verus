@@ -11,7 +11,8 @@ use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_mir_build_verus::verus::{
     BodyErasure, CallErasure, LoopErasure, LoopSpecEvaluationLocation, NodeErase, TreeErase,
-    VarErasure, VerusErasureCtxt, set_callback_fn, set_verus_aware_def_ids, set_verus_erasure_ctxt,
+    VarErasure, VerusErasureCtxt, get_verus_erasure_ctxt_option, set_callback_fn,
+    set_verus_aware_def_ids, set_verus_erasure_ctxt,
 };
 use rustc_span::Span;
 use std::collections::HashMap;
@@ -551,6 +552,31 @@ pub(crate) fn check_verus_aware_ids<'tcx>(
         }
     }
     Ok(())
+}
+
+/// Checks the patterns in the parameters and contracts of functions and consts whose bodies Verus
+/// does not verify. VIR relies on it: it takes the last arm of a `match` for every remaining case.
+pub(crate) fn check_trusted_contract_patterns<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    crate_items: &crate::external::CrateItems,
+) {
+    use crate::external::VerifOrExternal::VerusAware;
+    for item in crate_items.items.iter() {
+        let def_id = item.id.owner_id().def_id;
+        let VerusAware { external_body, external_fn_specification, .. } = item.verif else {
+            continue;
+        };
+        if !(external_body || external_fn_specification)
+            || tcx.hir_maybe_body_owned_by(def_id).is_none()
+        {
+            continue;
+        }
+        if get_verus_erasure_ctxt_option(def_id).is_some()
+            || prepare_local_def_id(tcx, def_id).is_ok()
+        {
+            rustc_mir_build_verus::verus::check_contract_patterns(tcx, def_id);
+        }
+    }
 }
 
 /// This is called when thir_body is called on the given item or some closure within it.

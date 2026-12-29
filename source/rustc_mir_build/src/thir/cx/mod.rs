@@ -119,7 +119,7 @@ pub(crate) struct ThirBuildCx<'tcx> {
 }
 
 impl<'tcx> ThirBuildCx<'tcx> {
-    fn new(
+    pub(crate) fn new(
         tcx: TyCtxt<'tcx>,
         def: LocalDefId,
         full_erasure: Option<std::sync::Arc<crate::verus::FullErasureCtxt>>,

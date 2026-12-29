@@ -1837,3 +1837,77 @@ test_verify_one_file! {
         }
     } => Err(err) => assert_one_fails(err)
 }
+
+// VIR takes the last arm for the missing cases, so callers would assume too much
+test_verify_one_file! {
+    #[test] incomplete_patterns_in_trusted_contracts verus_code! {
+        use vstd::prelude::*;
+
+        #[verifier::external_body]
+        fn is_present(x: Option<u8>) -> (present: bool)
+            ensures match x { Some(_) => present }
+        {
+            x.is_some()
+        }
+
+        #[verifier::external]
+        fn identity(x: bool) -> bool { x }
+
+        assume_specification[ identity ](x: bool) -> (result: bool)
+            ensures match x { true => result };
+
+        axiom fn in_quantifier(xs: Seq<Option<u8>>)
+            ensures forall|i: int| 0 <= i < xs.len() ==> match xs[i] { None => true };
+
+        axiom fn in_parameter(x @ Some(_): Option<u8>)
+            ensures x is Some;
+    } => Err(err) => assert_rust_error_msgs(err, &[
+        "non-exhaustive patterns: `None` not covered",
+        "non-exhaustive patterns: `false` not covered",
+        "non-exhaustive patterns: `Some(_)` not covered",
+        "refutable pattern in local binding",
+    ])
+}
+
+// These contracts are complete, but rustc's checks of exec code would reject them or crash
+test_verify_one_file! {
+    #[test] complete_patterns_in_trusted_contracts verus_code! {
+        use vstd::prelude::*;
+
+        // Exec code cannot move a value into `whole` and also borrow from it
+        #[verifier::external_body]
+        fn is_present(x: Option<Vec<u8>>) -> (present: bool)
+            ensures match x { whole @ Some(ref bytes) => present, None => !present }
+        {
+            x.is_some()
+        }
+
+        // The quantifier has a parameter, which a const cannot have
+        #[verifier::external_body]
+        exec const WIDTHS: [usize; 1]
+            ensures forall|i: int| 0 <= i < 1 ==> WIDTHS[i] == 4
+        {
+            [4]
+        }
+
+        spec fn width<const N: usize>() -> usize { N }
+
+        // `n` belongs to the const argument, not to the function
+        #[verifier::external_body]
+        fn first_width() -> (result: usize)
+            ensures result == width::<{ match WIDTHS { [n] => n } }>()
+        {
+            WIDTHS[0]
+        }
+
+        fn make_job() -> impl FnOnce() { || {} }
+
+        // rustc needs the body of `make_job` to see that the job is `Send`
+        #[verifier::external_body]
+        fn spawn_job()
+            ensures true
+        {
+            std::thread::spawn(make_job());
+        }
+    } => Ok(())
+}

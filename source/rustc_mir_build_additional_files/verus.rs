@@ -3,6 +3,7 @@ use crate::thir::cx::ThirBuildCx;
 // use crate::thir::pattern::pat_from_hir;
 use hir::HirId;
 use identify_ghost_code::{GhostDetectionCtxt, SpecCapture, SpecCaptureProjection, expr_callee};
+use rustc_data_structures::steal::Steal;
 use rustc_errors::ErrorGuaranteed;
 use rustc_hir as hir;
 use rustc_hir::QPath;
@@ -12,7 +13,7 @@ use rustc_middle::hir::place::{Place, PlaceBase, Projection, ProjectionKind};
 use rustc_middle::middle::region;
 use rustc_middle::thir::{
     AdtExprBase, Arm, ArmId, Block, BlockSafety, Expr, ExprId, ExprKind, LocalVarId, Pat, PatKind,
-    Stmt, StmtId, StmtKind,
+    Stmt, StmtId, StmtKind, Thir,
 };
 use rustc_middle::ty;
 use rustc_middle::ty::{
@@ -243,9 +244,7 @@ pub fn set_verus_erasure_ctxt(local_def_id: LocalDefId, erasure_ctxt: Arc<VerusE
     }
 }
 
-pub(crate) fn get_verus_erasure_ctxt_option(
-    local_def_id: LocalDefId,
-) -> Option<Arc<VerusErasureCtxt>> {
+pub fn get_verus_erasure_ctxt_option(local_def_id: LocalDefId) -> Option<Arc<VerusErasureCtxt>> {
     match &*VERUS_ERASURE_CTXT.read().unwrap() {
         Some(m) => m.get(&local_def_id).cloned(),
         None => None,
@@ -1130,6 +1129,102 @@ impl<'a, 'tcx> rustc_hir::intravisit::Visitor<'tcx> for VisitTreeForPats<'a, 'tc
     }
 }
 
+pub fn check_contract_patterns<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) {
+    let _ = crate::thir::pattern::check_match(tcx, def_id);
+}
+
+/// A THIR with only the patterns in the parameters and contract of `def_id`
+pub(crate) fn contract_thir<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: LocalDefId,
+) -> (Steal<Thir<'tcx>>, ExprId) {
+    use rustc_hir::intravisit::Visitor;
+    let mut cx = ThirBuildCx::new(tcx, def_id, None);
+    cx.verus_ctxt.do_time_travel_prevention = false;
+    let body = tcx.hir_body_owned_by(def_id);
+    let mut visitor = ContractVisitor { cx, in_contract: false, stmts: vec![] };
+    visitor.visit_body(body);
+    let ContractVisitor { mut cx, stmts, .. } = visitor;
+    let block = cx.thir.blocks.push(Block {
+        targeted_by_break: false,
+        region_scope: node_scope(body.value.hir_id),
+        span: body.value.span,
+        stmts: stmts.into_boxed_slice(),
+        expr: None,
+        safety_mode: BlockSafety::Safe,
+    });
+    let kind = ExprKind::Block { block };
+    let expr = expr_id_from_kind(&mut cx, kind, body.value.hir_id, body.value.span, tcx.types.unit);
+    (Steal::new(cx.thir), expr)
+}
+
+fn node_scope(hir_id: HirId) -> region::Scope {
+    region::Scope { local_id: hir_id.local_id, data: region::ScopeData::Node }
+}
+
+struct ContractVisitor<'tcx> {
+    cx: ThirBuildCx<'tcx>,
+    in_contract: bool,
+    stmts: Vec<StmtId>,
+}
+
+impl<'tcx> ContractVisitor<'tcx> {
+    /// Adds the patterns in `expr`, except in closures
+    fn add_patterns(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        let kind = StmtKind::Expr {
+            scope: node_scope(expr.hir_id),
+            expr: erase_tree(&mut self.cx, expr, TreeErase::IncludeBasicChecks),
+        };
+        self.stmts.push(self.cx.thir.stmts.push(Stmt { kind }));
+    }
+}
+
+impl<'tcx> rustc_hir::intravisit::Visitor<'tcx> for ContractVisitor<'tcx> {
+    type NestedFilter = rustc_middle::hir::nested_filter::OnlyBodies;
+
+    fn maybe_tcx(&mut self) -> TyCtxt<'tcx> {
+        self.cx.tcx
+    }
+
+    fn visit_anon_const(&mut self, _: &'tcx hir::AnonConst) {}
+
+    // Adds the parameter as a `let`, since a THIR has the parameters of one function only
+    fn visit_param(&mut self, param: &'tcx hir::Param<'tcx>) {
+        let kind = StmtKind::Let {
+            hir_id: param.hir_id,
+            remainder_scope: node_scope(param.hir_id),
+            init_scope: node_scope(param.hir_id),
+            pattern: erase_pat_all_binders(self.cx.pattern_from_hir(param.pat)),
+            initializer: None,
+            else_block: None,
+            span: param.span,
+        };
+        self.stmts.push(self.cx.thir.stmts.push(Stmt { kind }));
+    }
+
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        let was_in_contract = self.in_contract;
+        // rust_verify translates only the contract of such a body, so the calls that it erases are
+        // the contract
+        if !was_in_contract
+            && let (CallErasure::EraseTree(TreeErase::IncludeBasicChecks), _) =
+                handle_call(&self.cx.verus_ctxt, expr)
+        {
+            self.in_contract = true;
+            self.add_patterns(expr);
+        }
+        if let hir::ExprKind::Closure(closure) = expr.kind {
+            if self.in_contract {
+                self.add_patterns(self.cx.tcx.hir_body(closure.body).value);
+            } else if !matches!(closure.kind, hir::ClosureKind::Coroutine(_)) {
+                return; // a closure of the body; the contract of an `async fn` is in a coroutine
+            }
+        }
+        rustc_hir::intravisit::walk_expr(self, expr);
+        self.in_contract = was_in_contract;
+    }
+}
+
 struct VisitTreeForLocalUses<'a, 'tcx> {
     cx: &'a mut ThirBuildCx<'tcx>,
     erasure_ctxt: &'a VerusErasureCtxt,
@@ -1144,6 +1239,9 @@ impl<'a, 'tcx> rustc_hir::intravisit::Visitor<'tcx> for VisitTreeForLocalUses<'a
     fn maybe_tcx(&mut self) -> TyCtxt<'tcx> {
         self.cx.tcx
     }
+
+    // An anonymous const uses no locals of the body around it
+    fn visit_anon_const(&mut self, _: &'tcx hir::AnonConst) {}
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         match &expr.kind {

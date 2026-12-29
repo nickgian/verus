@@ -2848,6 +2848,13 @@ impl Verifier {
         // Export crate if requested.
         let local_crate = query.get_exportable_crate().map_err(map_query_err)?;
 
+        // This uses the results of mode checking, which the query above runs
+        let crate_items = self.crate_items.as_ref().unwrap();
+        crate::erase::check_trusted_contract_patterns(tcx, crate_items);
+        if tcx.dcx().err_count() != 0 {
+            return Ok(false);
+        }
+
         let time2 = Instant::now();
 
         let crate_metadata = crate::import_export::CrateMetadata {
